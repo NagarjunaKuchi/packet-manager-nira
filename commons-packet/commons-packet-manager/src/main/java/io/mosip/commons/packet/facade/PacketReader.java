@@ -33,6 +33,12 @@ public class PacketReader {
 
     private static final Logger LOGGER = PacketManagerLogger.getLogger(PacketReader.class);
 
+    /**
+     * Key expression of the meta info cache entry. It is shared with PacketReaderImpl, which fills
+     * the same entry while it reads the packet for the identity fields, so both must use this constant.
+     */
+    public static final String META_INFO_CACHE_KEY = "{'metaInfo'.concat('-').concat(#id).concat('-').concat(#source).concat('-').concat(#process)}";
+
     @Autowired(required = false)
     @Qualifier("referenceReaderProviders")
     @Lazy
@@ -131,7 +137,7 @@ public class PacketReader {
      * @return Map fields
      */
     @PreAuthorize("hasRole('METADATA_READ')")
-    @Cacheable(value = "packets", key = "{'metaInfo'.concat('-').concat(#id).concat('-').concat(#source).concat('-').concat(#process)}", condition = "#bypassCache == false")
+    @Cacheable(value = "packets", key = META_INFO_CACHE_KEY, condition = "#bypassCache == false")
     public Map<String, String> getMetaInfo(String id, String source, String process, boolean bypassCache) {
         LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
                 "getMetaInfo for source : " + source + " process : " + process);

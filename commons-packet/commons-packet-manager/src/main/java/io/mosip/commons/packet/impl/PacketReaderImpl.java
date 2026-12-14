@@ -33,8 +33,13 @@ import org.json.JSONException;
 import org.json.JSONObject;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.beans.factory.annotation.Value;
+import org.springframework.cache.Cache;
+import org.springframework.cache.CacheManager;
 import org.springframework.cache.annotation.Cacheable;
 import org.springframework.cloud.context.config.annotation.RefreshScope;
+import org.springframework.expression.Expression;
+import org.springframework.expression.spel.standard.SpelExpressionParser;
+import org.springframework.expression.spel.support.StandardEvaluationContext;
 import org.springframework.stereotype.Component;
 
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -73,8 +78,24 @@ public class PacketReaderImpl implements IPacketReader {
 
 	private static final Logger LOGGER = PacketManagerLogger.getLogger(PacketReaderImpl.class);
 
+	private static final String PACKETS_CACHE = "packets";
+
+	/** Same expression the PacketReader facade uses to cache getMetaInfo, so the key is built the same way. */
+	private static final Expression META_INFO_CACHE_KEY = new SpelExpressionParser()
+			.parseExpression(PacketReader.META_INFO_CACHE_KEY);
+
 	@Value("${mosip.commons.packetnames}")
 	private String packetNames;
+
+	/**
+	 * When true, reading the identity fields of a packet also fills the meta info cache entry, because
+	 * both come out of the same downloaded and decrypted packet. Set to false to switch it off.
+	 */
+	@Value("${mosip.commons.packet.metainfo.cache.warm:true}")
+	private boolean warmMetaInfoCache;
+
+	@Autowired(required = false)
+	private CacheManager cacheManager;
 
 	@Autowired
 	private PacketReader packetReader;
@@ -129,6 +150,8 @@ public class PacketReaderImpl implements IPacketReader {
 				"Getting all fields :: enrtry");
 		Map<String, Object> finalMap = new LinkedHashMap<>();
 		String[] sourcePacketNames = packetNames.split(",");
+		// null once the meta info could not be read from every packet, then nothing is cached for it
+		Map<String, String> metaInfo = warmMetaInfoCache ? new LinkedHashMap<>() : null;
 
 		try {
 			for (String srcPacket : sourcePacketNames) {
@@ -169,6 +192,9 @@ public class PacketReaderImpl implements IPacketReader {
 		            LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
 		    				"Fields map constructed in " + (end - start) + " ms");
 				}
+				// same downloaded packet, so the meta info costs no extra download or decryption
+				if (metaInfo != null && !readMetaInfoQuietly(id, packet, metaInfo))
+					metaInfo = null;
 			}
 		} catch (Exception e) {
 			LOGGER.error(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
@@ -183,7 +209,50 @@ public class PacketReaderImpl implements IPacketReader {
 			throw new GetAllIdentityException(e.getMessage());
 		}
 
+		if (metaInfo != null)
+			cacheMetaInfo(id, source, process, metaInfo);
 		return finalMap;
+	}
+
+	/**
+	 * Reads the meta info of an already downloaded packet for the cache. It never throws: if anything
+	 * goes wrong the meta info simply is not cached and getMetaInfo reads the packet itself later.
+	 *
+	 * @return false if the meta info could not be read
+	 */
+	private boolean readMetaInfoQuietly(String id, Packet packet, Map<String, String> metaInfo) {
+		try {
+			addMetaInfo(id, packet, metaInfo);
+			return true;
+		} catch (Exception e) {
+			LOGGER.warn(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
+					"Meta info not cached, could not be read while reading all fields : " + e.getMessage());
+			return false;
+		}
+	}
+
+	/**
+	 * Puts the meta info into the cache entry that PacketReader.getMetaInfo reads, using the key that
+	 * method builds, so the later getMetaInfo call for this packet does not download it again.
+	 * Never throws; a cache problem must not fail reading the fields.
+	 */
+	private void cacheMetaInfo(String id, String source, String process, Map<String, String> metaInfo) {
+		try {
+			Cache cache = cacheManager != null ? cacheManager.getCache(PACKETS_CACHE) : null;
+			if (cache == null)
+				return;
+			StandardEvaluationContext context = new StandardEvaluationContext();
+			context.setVariable("id", id);
+			context.setVariable("source", source);
+			context.setVariable("process", process);
+			Object key = META_INFO_CACHE_KEY.getValue(context);
+			cache.put(key, metaInfo);
+			LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
+					"Meta info cached while reading all fields");
+		} catch (Exception e) {
+			LOGGER.warn(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
+					"Meta info not cached : " + e.getMessage());
+		}
 	}
 
 	@Override
@@ -345,36 +414,7 @@ public class PacketReaderImpl implements IPacketReader {
 		try {
 			for (String packetName : sourcePacketNames) {
 				Packet packet = packetKeeper.getPacket(getPacketInfo(id, packetName, source, process));
-				LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
-	    				"Unzipping packet for meta info");
-	        	long start = System.currentTimeMillis();
-				InputStream idJsonStream = ZipUtils.unzipAndGetFile(packet.getPacket(), "PACKET_META_INFO");
-				long end = System.currentTimeMillis();
-	            LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
-	    				"Packet unzipped for meta info in " + (end - start) + " ms");
-				if (idJsonStream != null) {
-					LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
-		    				"Constructing fields map for meta info");
-		        	start = System.currentTimeMillis();
-					byte[] bytearray = IOUtils.toByteArray(idJsonStream);
-					String jsonString = new String(bytearray);
-					LinkedHashMap<String, Object> currentIdMap = (LinkedHashMap<String, Object>) mapper
-							.readValue(jsonString, LinkedHashMap.class).get(IDENTITY);
-
-					currentIdMap.keySet().stream().forEach(key -> {
-						try {
-							finalMap.putIfAbsent(key,
-									currentIdMap.get(key) != null ? JsonUtils
-											.javaObjectToJsonString(currentIdMap.get(key)).replaceAll("^\"|\"$", "")
-											: null);
-						} catch (io.mosip.kernel.core.util.exception.JsonProcessingException e) {
-							throw new GetAllMetaInfoException(e.getMessage());
-						}
-					});
-					end = System.currentTimeMillis();
-		            LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
-		    				"Fields map constructed for meta info in " + (end - start) + " ms");
-				}
+				addMetaInfo(id, packet, finalMap);
 			}
 		} catch (Exception e) {
 			if (e instanceof BaseCheckedException) {
@@ -387,6 +427,43 @@ public class PacketReaderImpl implements IPacketReader {
 			throw new GetAllMetaInfoException(e.getMessage());
 		}
 		return finalMap;
+	}
+
+	/**
+	 * Adds the PACKET_META_INFO identity entries of one downloaded packet to finalMap, keeping the
+	 * first value found for a key. Used by getMetaInfo and while reading all fields for the cache.
+	 */
+	private void addMetaInfo(String id, Packet packet, Map<String, String> finalMap) throws IOException {
+		LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
+				"Unzipping packet for meta info");
+		long start = System.currentTimeMillis();
+		InputStream idJsonStream = ZipUtils.unzipAndGetFile(packet.getPacket(), "PACKET_META_INFO");
+		long end = System.currentTimeMillis();
+		LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
+				"Packet unzipped for meta info in " + (end - start) + " ms");
+		if (idJsonStream != null) {
+			LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
+					"Constructing fields map for meta info");
+			start = System.currentTimeMillis();
+			byte[] bytearray = IOUtils.toByteArray(idJsonStream);
+			String jsonString = new String(bytearray);
+			LinkedHashMap<String, Object> currentIdMap = (LinkedHashMap<String, Object>) mapper
+					.readValue(jsonString, LinkedHashMap.class).get(IDENTITY);
+
+			currentIdMap.keySet().stream().forEach(key -> {
+				try {
+					finalMap.putIfAbsent(key,
+							currentIdMap.get(key) != null ? JsonUtils
+									.javaObjectToJsonString(currentIdMap.get(key)).replaceAll("^\"|\"$", "")
+									: null);
+				} catch (io.mosip.kernel.core.util.exception.JsonProcessingException e) {
+					throw new GetAllMetaInfoException(e.getMessage());
+				}
+			});
+			end = System.currentTimeMillis();
+			LOGGER.info(PacketManagerLogger.SESSIONID, PacketManagerLogger.REGISTRATIONID, id,
+					"Fields map constructed for meta info in " + (end - start) + " ms");
+		}
 	}
 
 	@Override
